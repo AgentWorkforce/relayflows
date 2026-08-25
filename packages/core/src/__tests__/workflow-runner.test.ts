@@ -550,12 +550,12 @@ agents:
         return calls < 3 ? unavailable() : okWorkspace();
       }));
       const r = runnerIn('relayflows-provision-retry-');
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
-      await (r as any).ensureRelaycastApiKey('wf-retry');
+      await (r as any).brokerTransport.ensureApiKey('wf-retry');
 
       expect(calls).toBe(3);
-      expect((r as any).relayApiKey).toBe('rk_live_test');
+      expect((r as any).brokerTransport.apiKey).toBe('rk_live_test');
     });
 
     it('retries a dropped connection, not just an HTTP status', async () => {
@@ -567,12 +567,12 @@ agents:
         return okWorkspace();
       }));
       const r = runnerIn('relayflows-provision-network-');
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
-      await (r as any).ensureRelaycastApiKey('wf-network');
+      await (r as any).brokerTransport.ensureApiKey('wf-network');
 
       expect(calls).toBe(2);
-      expect((r as any).relayApiKey).toBe('rk_live_test');
+      expect((r as any).brokerTransport.apiKey).toBe('rk_live_test');
     });
 
     it('does NOT retry a 4xx — that is the caller at fault', async () => {
@@ -588,9 +588,9 @@ agents:
         } as unknown as Response;
       }));
       const r = runnerIn('relayflows-provision-4xx-');
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
-      await expect((r as any).ensureRelaycastApiKey('wf-4xx')).rejects.toThrow(/401/);
+      await expect((r as any).brokerTransport.ensureApiKey('wf-4xx')).rejects.toThrow(/401/);
       expect(calls).toBe(1);
     });
 
@@ -602,9 +602,9 @@ agents:
         return calls === 1 ? unavailable('3600') : okWorkspace();
       }));
       const r = runnerIn('relayflows-provision-retry-after-');
-      const delaySpy = vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      const delaySpy = vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
-      await (r as any).ensureRelaycastApiKey('wf-retry-after');
+      await (r as any).brokerTransport.ensureApiKey('wf-retry-after');
 
       // 3600s would stall the run; the ceiling clamps it.
       const waited = delaySpy.mock.calls.map(([ms]) => ms as number);
@@ -620,10 +620,10 @@ agents:
         return unavailable();
       }));
       const r = runnerIn('relayflows-provision-exhaust-');
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
       // The message must tell the user this is upstream, not their flow.
-      await expect((r as any).ensureRelaycastApiKey('wf-exhaust')).rejects.toThrow(
+      await expect((r as any).brokerTransport.ensureApiKey('wf-exhaust')).rejects.toThrow(
         /shedding load, not a problem with this flow/
       );
       expect(calls).toBe(4);
@@ -669,12 +669,12 @@ agents:
       }) as never);
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'relayflows-body-drop-'));
       const r = new WorkflowRunner({ db, cwd: tmpDir });
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
-      await (r as any).ensureRelaycastApiKey('wf-body-drop');
+      await (r as any).brokerTransport.ensureApiKey('wf-body-drop');
 
       expect(calls).toBe(2);
-      expect((r as any).relayApiKey).toBe('rk_live_test');
+      expect((r as any).brokerTransport.apiKey).toBe('rk_live_test');
     });
 
     it('does not reuse a previous response Retry-After after a later connection failure', async () => {
@@ -696,9 +696,9 @@ agents:
       }) as never);
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'relayflows-stale-retry-after-'));
       const r = new WorkflowRunner({ db, cwd: tmpDir });
-      const delaySpy = vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      const delaySpy = vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
-      await (r as any).ensureRelaycastApiKey('wf-stale-retry-after');
+      await (r as any).brokerTransport.ensureApiKey('wf-stale-retry-after');
 
       const waited = delaySpy.mock.calls.map(([ms]) => ms as number);
       expect(waited).toHaveLength(2);
@@ -707,7 +707,7 @@ agents:
       // The second attempt is a network rejection with NO response, so it must
       // fall back to linear backoff rather than reusing the stale 503 header.
       expect(waited[1]).toBe(2_000);
-      expect((r as any).relayApiKey).toBe('rk_live_test');
+      expect((r as any).brokerTransport.apiKey).toBe('rk_live_test');
     });
   });
 
@@ -736,11 +736,11 @@ agents:
       const r = new WorkflowRunner({ db, cwd: tmpDir });
       (r as any).abortController = new AbortController();
       // Abort while the first backoff is in flight.
-      vi.spyOn(r as any, 'abortableDelay').mockImplementation(async () => {
+      vi.spyOn((r as any).brokerTransport, 'abortableDelay').mockImplementation(async () => {
         (r as any).abortController.abort();
       });
 
-      await expect((r as any).ensureRelaycastApiKey('wf-abort')).rejects.toThrow(/aborted/i);
+      await expect((r as any).brokerTransport.ensureApiKey('wf-abort')).rejects.toThrow(/aborted/i);
       // One attempt made, none after the abort — without the check this would
       // keep retrying for tens of seconds against a cancelled run.
       expect(calls).toBe(1);
@@ -779,9 +779,9 @@ agents:
       }) as never);
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'relayflows-stage-ws-'));
       const r = new WorkflowRunner({ db, cwd: tmpDir });
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
-      await expect((r as any).ensureRelaycastApiKey('wf-stage')).rejects.toThrow(
+      await expect((r as any).brokerTransport.ensureApiKey('wf-stage')).rejects.toThrow(
         /\[setup:workspace-provisioning\]/
       );
     });
@@ -790,7 +790,7 @@ agents:
       fetchSpy2 = vi.spyOn(globalThis, 'fetch').mockImplementation((async () => okWorkspace2()) as never);
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'relayflows-broker-retry-'));
       const r = new WorkflowRunner({ db, cwd: tmpDir });
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
       let attempts = 0;
       mockHarnessDriverSpawn.mockImplementation(async () => {
@@ -799,7 +799,7 @@ agents:
         return mockRelayInstance;
       });
 
-      await (r as any).startOrReuseSharedBroker('run-broker-retry', 'wf-broker-retry', false);
+      await (r as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-broker-retry', brokerName: 'test-broker', channel: 'wf-broker-retry', relaycastDisabled: false });
 
       expect(attempts).toBe(2);
     });
@@ -808,7 +808,7 @@ agents:
       fetchSpy2 = vi.spyOn(globalThis, 'fetch').mockImplementation((async () => okWorkspace2()) as never);
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'relayflows-broker-exhaust-'));
       const r = new WorkflowRunner({ db, cwd: tmpDir });
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
       mockHarnessDriverSpawn.mockImplementation(async () => {
         throw new Error('Service Unavailable');
@@ -817,7 +817,7 @@ agents:
       // The stage tag is the whole point: this is what tells the next person
       // WHICH pre-step call failed instead of leaving them to infer it.
       await expect(
-        (r as any).startOrReuseSharedBroker('run-broker-exhaust', 'wf-broker-exhaust', false)
+        (r as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-broker-exhaust', brokerName: 'test-broker', channel: 'wf-broker-exhaust', relaycastDisabled: false })
       ).rejects.toThrow(/\[setup:broker-startup\]/);
     });
 
@@ -825,7 +825,7 @@ agents:
       fetchSpy2 = vi.spyOn(globalThis, 'fetch').mockImplementation((async () => okWorkspace2()) as never);
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'relayflows-broker-config-'));
       const r = new WorkflowRunner({ db, cwd: tmpDir });
-      vi.spyOn(r as any, 'delay').mockResolvedValue(undefined);
+      vi.spyOn((r as any).brokerTransport, 'delay').mockResolvedValue(undefined);
 
       let attempts = 0;
       mockHarnessDriverSpawn.mockImplementation(async () => {
@@ -834,7 +834,7 @@ agents:
       });
 
       await expect(
-        (r as any).startOrReuseSharedBroker('run-broker-config', 'wf-broker-config', false)
+        (r as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-broker-config', brokerName: 'test-broker', channel: 'wf-broker-config', relaycastDisabled: false })
       ).rejects.toThrow(/binary not found/);
       // A misconfiguration fails identically every time; retrying only delays it.
       expect(attempts).toBe(1);
@@ -864,11 +864,11 @@ agents:
         vi.stubEnv('RELAY_BASE_URL', '');
         localRunner = new WorkflowRunner({ db, cwd: tmpDir });
 
-        await (localRunner as any).ensureRelaycastApiKey('wf-default');
+        await (localRunner as any).brokerTransport.ensureApiKey('wf-default');
         await expect((localRunner as any).mintRunObserverUrl('wf-default')).resolves.toContain(
           'ot_live_test'
         );
-        await (localRunner as any).startOrReuseSharedBroker('run-default', 'wf-default', false);
+        await (localRunner as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-default', brokerName: 'test-broker', channel: 'wf-default', relaycastDisabled: false });
 
         const engineCalls = fetchSpy.mock.calls
           .map(([url]) => String(url))
@@ -912,9 +912,9 @@ agents:
       });
 
       try {
-        await (localRunner as any).ensureRelaycastApiKey('wf-explicit');
+        await (localRunner as any).brokerTransport.ensureApiKey('wf-explicit');
         await (localRunner as any).mintRunObserverUrl('wf-explicit');
-        await (localRunner as any).startOrReuseSharedBroker('run-explicit', 'wf-explicit', false);
+        await (localRunner as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-explicit', brokerName: 'test-broker', channel: 'wf-explicit', relaycastDisabled: false });
         expect((localRunner as any).getRelaycastBaseUrl()).toBe('https://engine.example.test');
         expect(
           fetchSpy.mock.calls
@@ -968,7 +968,7 @@ agents:
       });
 
       try {
-        await expect((localRunner as any).ensureRelaycastApiKey('wf-invalid')).rejects.toThrow(
+        await expect((localRunner as any).brokerTransport.ensureApiKey('wf-invalid')).rejects.toThrow(
           'Relaycast base URL must use http or https'
         );
         expect(fetchSpy).not.toHaveBeenCalled();
@@ -990,7 +990,7 @@ agents:
 
       try {
         expect((localRunner as any).getRelaycastBaseUrl()).toBe('http://localhost:4000');
-        await expect((remoteRunner as any).ensureRelaycastApiKey('wf-http')).rejects.toThrow(
+        await expect((remoteRunner as any).brokerTransport.ensureApiKey('wf-http')).rejects.toThrow(
           'Relaycast base URL must use https except for loopback hosts'
         );
         expect(fetchSpy).not.toHaveBeenCalled();
@@ -1007,7 +1007,7 @@ agents:
       const localRunner = new WorkflowRunner({ db, relay: { env: { RELAYCAST_BASE_URL: baseUrl } } });
 
       try {
-        await expect((localRunner as any).ensureRelaycastApiKey('wf-invalid')).rejects.toThrow(
+        await expect((localRunner as any).brokerTransport.ensureApiKey('wf-invalid')).rejects.toThrow(
           'Relaycast base URL must not include a query or fragment'
         );
         expect(fetchSpy).not.toHaveBeenCalled();
@@ -1038,7 +1038,7 @@ agents:
       });
 
       try {
-        await (localRunner as any).startOrReuseSharedBroker('run-mismatch', 'wf-mismatch', false);
+        await (localRunner as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-mismatch', brokerName: 'test-broker', channel: 'wf-mismatch', relaycastDisabled: false });
         expect(mockRelayInstance.shutdown).toHaveBeenCalled();
         // The unlocked probe disconnects its transport; the locked probe then
         // owns and shuts down the incompatible broker before replacement.
@@ -1076,7 +1076,7 @@ agents:
 
       try {
         await expect(
-          (localRunner as any).startOrReuseSharedBroker('run-conflict', 'wf-conflict', false)
+          (localRunner as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-conflict', brokerName: 'test-broker', channel: 'wf-conflict', relaycastDisabled: false })
         ).rejects.toThrow('Cannot replace shared broker');
         // Both the unlocked probe and the lock-protected probe connected to
         // the incompatible broker and must release their transports.
@@ -1108,7 +1108,7 @@ agents:
       });
 
       try {
-        await (localRunner as any).startOrReuseSharedBroker('run-session-error', 'wf-session-error', false);
+        await (localRunner as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-session-error', brokerName: 'test-broker', channel: 'wf-session-error', relaycastDisabled: false });
         expect(mockRelayInstance.disconnect).toHaveBeenCalledTimes(2);
         expect(mockRelayInstance.shutdown).not.toHaveBeenCalled();
         expect(mockHarnessDriverSpawn).toHaveBeenCalled();
@@ -1136,10 +1136,10 @@ agents:
       });
 
       try {
-        await (localRunner as any).startOrReuseSharedBroker('run-legacy', 'wf-legacy', false);
+        await (localRunner as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-legacy', brokerName: 'test-broker', channel: 'wf-legacy', relaycastDisabled: false });
         expect(mockRelayInstance.disconnect).not.toHaveBeenCalled();
         expect(mockHarnessDriverSpawn).not.toHaveBeenCalled();
-        expect((localRunner as any).relay).toBe(mockRelayInstance);
+        expect((localRunner as any).brokerTransport.relay).toBe(mockRelayInstance);
       } finally {
         await localRunner.shutdownRelay().catch(() => undefined);
         mockRelayInstance.getSession.mockResolvedValue({ relay_base_url: 'https://api.relaycast.dev' });
@@ -1166,10 +1166,10 @@ agents:
       });
 
       try {
-        await (localRunner as any).startOrReuseSharedBroker('run-canonical', 'wf-canonical', false);
+        await (localRunner as any).brokerTransport.startOrReuseSharedBroker({ runId: 'run-canonical', brokerName: 'test-broker', channel: 'wf-canonical', relaycastDisabled: false });
         expect(mockRelayInstance.disconnect).not.toHaveBeenCalled();
         expect(mockHarnessDriverSpawn).not.toHaveBeenCalled();
-        expect((localRunner as any).relay).toBe(mockRelayInstance);
+        expect((localRunner as any).brokerTransport.relay).toBe(mockRelayInstance);
       } finally {
         await localRunner.shutdownRelay().catch(() => undefined);
         mockRelayInstance.getSession.mockResolvedValue({ relay_base_url: 'https://api.relaycast.dev' });
@@ -1179,8 +1179,8 @@ agents:
   });
 
   describe('execute', () => {
-    // `ensureRelaycastApiKey` promises "each run gets full isolation" by creating
-    // a fresh workspace per run. It early-returns when `relayApiKey` is already
+    // `ensureApiKey` promises "each run gets full isolation" by creating
+    // a fresh workspace per run. It early-returns when the transport's key is already
     // set, so teardown has to clear an auto-created one — otherwise a second run
     // on the same instance silently joins the first run's workspace, where the
     // first run's observer link can still watch it.
@@ -1210,14 +1210,14 @@ agents:
 
       try {
         // First run resolves a key, then tears down.
-        await (runner as any).ensureRelaycastApiKey('wf-first');
-        expect((runner as any).relayApiKey).toBe('rk_live_workspace_1');
+        await (runner as any).brokerTransport.ensureApiKey('wf-first');
+        expect((runner as any).brokerTransport.apiKey).toBe('rk_live_workspace_1');
         await runner.execute(deterministicConfig('first-run'), 'default');
 
         // Second run must provision its own workspace rather than early-returning
         // onto the first run's — which the first run's observer link can watch.
-        await (runner as any).ensureRelaycastApiKey('wf-second');
-        expect((runner as any).relayApiKey).toBe('rk_live_workspace_2');
+        await (runner as any).brokerTransport.ensureApiKey('wf-second');
+        expect((runner as any).brokerTransport.apiKey).toBe('rk_live_workspace_2');
 
         const workspaceCalls = fetchSpy.mock.calls.filter((call) =>
           String(call[0]).includes('/v1/workspaces')
@@ -1234,16 +1234,16 @@ agents:
       // The reset sits ahead of fallible teardown for exactly this reason: a
       // rejecting `shutdownRelay()` skips the rest of the finally block, and
       // this invariant must not be lost to a failed broker shutdown.
-      (runner as any).relayApiKey = 'rk_live_autocreated';
-      (runner as any).relayApiKeyAutoCreated = true;
+      (runner as any).brokerTransport._apiKey = 'rk_live_autocreated';
+      (runner as any).brokerTransport._apiKeyAutoCreated = true;
       vi.spyOn(runner as any, 'shutdownRelay').mockRejectedValue(new Error('broker shutdown failed'));
 
       await runner
         .execute(deterministicConfig('teardown-resets-despite-shutdown-failure'), 'default')
         .catch(() => undefined);
 
-      expect((runner as any).relayApiKey).toBeUndefined();
-      expect((runner as any).relayApiKeyAutoCreated).toBe(false);
+      expect((runner as any).brokerTransport.apiKey).toBeUndefined();
+      expect((runner as any).brokerTransport.apiKeyAutoCreated).toBe(false);
     });
 
     it('reuses a caller-supplied key across runs without provisioning a workspace', async () => {
@@ -1255,14 +1255,14 @@ agents:
       }) as unknown as typeof fetch);
 
       try {
-        await (runner as any).ensureRelaycastApiKey('wf-first');
-        expect((runner as any).relayApiKey).toBe('rk_live_caller_supplied');
-        expect((runner as any).relayApiKeyAutoCreated).toBe(false);
+        await (runner as any).brokerTransport.ensureApiKey('wf-first');
+        expect((runner as any).brokerTransport.apiKey).toBe('rk_live_caller_supplied');
+        expect((runner as any).brokerTransport.apiKeyAutoCreated).toBe(false);
 
         await runner.execute(deterministicConfig('supplied-key-run'), 'default');
 
-        await (runner as any).ensureRelaycastApiKey('wf-second');
-        expect((runner as any).relayApiKey).toBe('rk_live_caller_supplied');
+        await (runner as any).brokerTransport.ensureApiKey('wf-second');
+        expect((runner as any).brokerTransport.apiKey).toBe('rk_live_caller_supplied');
 
         expect(
           fetchSpy.mock.calls.filter((call) => String(call[0]).includes('/v1/workspaces'))
@@ -1425,14 +1425,28 @@ agents:
 
         await Promise.all(
           runners.map((candidate, index) =>
-            (candidate as any).startOrReuseSharedBroker(`run-${index}`, `wf-${index}`, true)
+            (candidate as any).brokerTransport.start(
+              {
+                runId: `run-${index}`,
+                brokerName: `relayflows-run-${index}`,
+                channel: `wf-${index}`,
+                relaycastDisabled: true,
+              },
+              {
+                onEvent: vi.fn(),
+                onLog: vi.fn(),
+                getActiveAgentNames: () => [],
+              }
+            )
           )
         );
 
         expect(HarnessDriverClient.spawn).toHaveBeenCalledTimes(1);
         expect(HarnessDriverClient.connect).toHaveBeenCalledTimes(3);
 
-        const starter = runners.find((candidate) => (candidate as any).sharedBrokerLease?.startedBroker);
+        const starter = runners.find(
+          (candidate) => (candidate as any).brokerTransport.sharedBrokerLease?.startedBroker
+        );
         expect(starter).toBeDefined();
         const attached = runners.filter((candidate) => candidate !== starter);
 
@@ -1585,15 +1599,20 @@ agents:
 
     it('refuses broker recovery while workflow agents are still active', async () => {
       const candidate = new WorkflowRunner({ db, workspaceId: 'ws-test' });
-      (candidate as any).currentBrokerContext = {
+      const transport = (candidate as any).brokerTransport;
+      transport.context = {
         runId: 'run-active',
         brokerName: 'relayflows-run-active',
         channel: 'wf-active',
         relaycastDisabled: true,
       };
-      (candidate as any).activeAgentHandles.set('active-agent', { name: 'active-agent' });
+      transport.hooks = {
+        onEvent: vi.fn(),
+        onLog: vi.fn(),
+        getActiveAgentNames: () => ['active-agent'],
+      };
 
-      await expect((candidate as any).recoverBroker('spawn failed')).rejects.toThrow(
+      await expect(transport.recoverBroker('spawn failed')).rejects.toThrow(
         'Broker recovery is unsafe while 1 agent is still active: active-agent'
       );
       expect(mockHarnessDriverSpawn).not.toHaveBeenCalled();

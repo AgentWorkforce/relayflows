@@ -14,9 +14,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
-  rmSync,
   statSync,
-  unlinkSync,
   watch,
   writeFileSync,
 } from 'node:fs';
@@ -157,17 +155,20 @@ import {
   WorkflowCompletionError,
 } from './verification.js';
 
-/** One engine origin for workspace, observer, broker, and child-agent calls. */
-export const DEFAULT_RELAYCAST_BASE_URL = 'https://api.relaycast.dev';
 
 // ── Broker client / messaging imports ───────────────────────────────────────
 
-// Broker / PTY / lifecycle is driven by the harness-driver client; messaging
-// uses @relaycast/sdk (below).
-import { HarnessDriverClient } from '@agent-relay/harness-driver';
-import type { RuntimeSpawnOptions, SpawnPtyInput } from '@agent-relay/harness-driver';
+// Broker / PTY / Relaycast lifecycle is isolated behind BrokerTransportPort.
+import type { RuntimeSpawnOptions } from '@agent-relay/harness-driver';
 import { WorkflowAgentHandle } from './agent-handle.js';
-import { RelayCast, RelayError, type AgentClient } from '@relaycast/sdk';
+import {
+  HarnessBrokerTransport,
+  resolveBrokerTransportMode,
+  resolveRelaycastBaseUrl,
+  type BrokerRunContext,
+  type BrokerTransportMode,
+  type BrokerTransportPort,
+} from './broker-transport.js';
 import { SlackClient } from '@relayflows/slack-primitive';
 import { RelayfileSetup, RelayFileClient, type ChangeEvent, type FilesystemEvent, type Subscription } from '@relayfile/sdk';
 
@@ -247,125 +248,6 @@ function filteredEnv(extra?: Record<string, string | undefined>): Record<string,
     Object.assign(env, extra);
   }
   return env;
-}
-
-/**
- * Resolve and validate the Relaycast engine origin once at the runner boundary.
- *
- * The broker has a different hosted default than RelayFlows, so omitting this
- * value from its environment can pair a freshly-created workspace with the
- * wrong engine. Empty values retain the broker's "unset" semantics; malformed
- * non-empty values fail before credentials are sent anywhere.
- */
-function resolveRelaycastBaseUrl(
-  optionEnv: Record<string, string | undefined>,
-  processEnv: Record<string, string | undefined> = {}
-): string {
-  const configured = [
-    optionEnv.RELAYCAST_BASE_URL,
-    optionEnv.RELAY_BASE_URL,
-    processEnv.RELAYCAST_BASE_URL,
-    processEnv.RELAY_BASE_URL,
-  ]
-    .map((value) => value?.trim())
-    .find((value): value is string => Boolean(value));
-  const value = configured ?? DEFAULT_RELAYCAST_BASE_URL;
-
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new Error(`Invalid Relaycast base URL: ${value}`);
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Relaycast base URL must use http or https: ${value}`);
-  }
-  if (!parsed.hostname) {
-    throw new Error(`Relaycast base URL must include a hostname: ${value}`);
-  }
-  const isLoopbackHost =
-    parsed.hostname === 'localhost' ||
-    parsed.hostname === '127.0.0.1' ||
-    parsed.hostname === '[::1]' ||
-    parsed.hostname.endsWith('.localhost');
-  if (parsed.protocol === 'http:' && !isLoopbackHost) {
-    throw new Error(`Relaycast base URL must use https except for loopback hosts: ${value}`);
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error(`Relaycast base URL must not include a query or fragment: ${value}`);
-  }
-
-  // URL#origin normalizes hostname casing and removes default ports. Keep a
-  // configured path (some self-hosted deployments mount the API below one),
-  // while removing insignificant trailing slashes.
-  const pathname = parsed.pathname.replace(/\/+$/, '');
-  return `${parsed.origin}${pathname}`;
-}
-
-// ── Shared broker coordination ──────────────────────────────────────────────
-
-const BROKER_CONNECTION_FILENAME = 'connection.json';
-const SHARED_BROKER_LOCK_DIRNAME = '.relayflows-start.lock';
-const SHARED_BROKER_LEASE_DIRNAME = 'relayflows-runs';
-const SHARED_BROKER_OWNER_FILENAME = 'relayflows-owner.json';
-const SHARED_BROKER_LOCK_POLL_MS = 200;
-const SHARED_BROKER_DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
-
-interface BrokerConnectionFile {
-  url: string;
-  api_key: string;
-  pid: number;
-  port?: number;
-}
-
-interface SharedBrokerLease {
-  stateDir: string;
-  connectionPath: string;
-  ownerPath: string;
-  leasePath: string;
-  startedBroker: boolean;
-}
-
-function parseBrokerConnectionFile(raw: string): BrokerConnectionFile | null {
-  try {
-    const conn = JSON.parse(raw);
-    if (
-      typeof conn.url === 'string' &&
-      typeof conn.api_key === 'string' &&
-      typeof conn.pid === 'number' &&
-      conn.pid > 0
-    ) {
-      return conn as BrokerConnectionFile;
-    }
-  } catch {
-    // Invalid JSON is handled as no reusable broker.
-  }
-  return null;
-}
-
-function readBrokerConnectionFile(connectionPath: string): BrokerConnectionFile | null {
-  try {
-    return parseBrokerConnectionFile(readFileSync(connectionPath, 'utf-8'));
-  } catch {
-    return null;
-  }
-}
-
-function isPidRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function safeUnlinkSync(filePath: string): void {
-  try {
-    unlinkSync(filePath);
-  } catch {
-    // Best-effort cleanup.
-  }
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -481,6 +363,10 @@ export interface WorkflowRunnerOptions {
   db?: WorkflowDb;
   workspaceId?: string;
   relay?: RuntimeSpawnOptions;
+  /** Explicit broker transport. Takes precedence over the rollout selector. */
+  brokerTransport?: BrokerTransportPort;
+  /** Per-run rollout selector; falls back to RELAYFLOWS_INTEGRATION_TRANSPORT. */
+  brokerTransportMode?: BrokerTransportMode;
   cwd?: string;
   summaryDir?: string;
   executor?: RunnerStepExecutor;
@@ -683,46 +569,8 @@ const DEFAULT_ANSWER_FILE_POLL_MS = 5_000;
 const DEFAULT_WORKFLOW_MAX_RETRIES = 2;
 const DEFAULT_WORKFLOW_REPAIR_RETRIES = 2;
 const DEFAULT_WORKFLOW_RETRY_DELAY_MS = 1000;
-const BROKER_OPERATION_MAX_ATTEMPTS = 3;
-const BROKER_OPERATION_RETRY_DELAY_MS = 1_000;
 const AGENT_TRANSIENT_NETWORK_MAX_ATTEMPTS = 3;
 const AGENT_TRANSIENT_NETWORK_RETRY_DELAY_MS = 1_000;
-/**
- * Workspace provisioning runs BEFORE step one, so a single transient failure
- * there kills the whole run with zero steps executed and an error that says
- * nothing about the user's flow ("Service Unavailable"). Relaycast sheds load
- * with 503 under database pressure, which is exactly the shape worth retrying.
- */
-const WORKSPACE_PROVISION_MAX_ATTEMPTS = 4;
-const WORKSPACE_PROVISION_RETRY_DELAY_MS = 1_000;
-const WORKSPACE_PROVISION_MAX_RETRY_AFTER_MS = 15_000;
-/**
- * Broker startup also registers with Relaycast, so it fails the same way and
- * for the same reason as workspace provisioning — before step one, taking the
- * whole run with it.
- */
-const BROKER_SPAWN_MAX_ATTEMPTS = 3;
-const BROKER_SPAWN_RETRY_DELAY_MS = 2_000;
-
-/**
- * Names the setup call that failed, so a pre-step-one failure is diagnosable
- * from the run record alone.
- *
- * A bare `Service Unavailable` in a failed run is unattributable: three
- * separate calls happen before the first step (workspace provisioning, observer
- * minting, broker startup) and any of them can produce it. On 2026-09-10 that
- * ambiguity meant the failing call had to be GUESSED from a run record, which
- * is a poor basis for choosing what to fix.
- */
-export function describeSetupFailure(stage: string, error: unknown): Error {
-  const message = error instanceof Error ? error.message : String(error);
-  const tagged = new Error(`[setup:${stage}] ${message}`);
-  if (error instanceof Error && error.stack) tagged.stack = error.stack;
-  (tagged as { cause?: unknown }).cause = error;
-  (tagged as { setupStage?: string }).setupStage = stage;
-  return tagged;
-}
-
 /**
  * The one Relayfile base URL default.
  *
@@ -956,13 +804,6 @@ interface ChannelEvidenceOptions {
   origin?: CompletionEvidenceChannelOrigin;
 }
 
-interface BrokerRunContext {
-  runId: string;
-  brokerName: string;
-  channel: string;
-  relaycastDisabled: boolean;
-}
-
 // ── CLI resolution ───────────────────────────────────────────────────────────
 
 /**
@@ -1012,15 +853,7 @@ export class WorkflowRunner {
   private readonly envSecrets?: Record<string, string>;
   private readonly templateResolver: TemplateResolver;
   private readonly channelMessenger: ChannelMessenger;
-
-  /** @internal exposed for CLI signal-handler shutdown only */
-  relay?: HarnessDriverClient;
-  private currentBrokerContext?: BrokerRunContext;
-  private brokerRecoveryPromise?: Promise<void>;
-  private relaycast?: RelayCast;
-  private relaycastAgent?: AgentClient;
-  private relayApiKey?: string;
-  private relayApiKeyAutoCreated = false;
+  private readonly brokerTransport: BrokerTransportPort;
   private channel?: string;
   private trajectory?: WorkflowTrajectory;
   private abortController?: AbortController;
@@ -1113,11 +946,6 @@ export class WorkflowRunner {
   private workersFileLock: Promise<void> = Promise.resolve();
   /** Timestamp when the current workflow run started, for elapsed-time logging. */
   private runStartTime?: number;
-  /** Unsubscribe handle for broker stderr listener wired during a run. */
-  private unsubBrokerStderr?: () => void;
-  private unsubRelayListeners: Array<() => void> = [];
-  /** Local lease metadata for the shared workflow broker, when broker init was needed. */
-  private sharedBrokerLease?: SharedBrokerLease;
   /** Tracks last idle log time per agent to debounce idle warnings (30s multiples). */
   private readonly lastIdleLog = new Map<string, number>();
   /** Tracks last logged activity type per agent to avoid duplicate status lines. */
@@ -1153,6 +981,28 @@ export class WorkflowRunner {
     this.executor = options.executor;
     this.processBackend = options.processBackend;
     this.envSecrets = options.envSecrets;
+    this.brokerTransport =
+      options.brokerTransport ??
+      new HarnessBrokerTransport({
+        cwd: this.cwd,
+        relay: this.relayOptions,
+        mode: resolveBrokerTransportMode(options.brokerTransportMode, {
+          ...process.env,
+          ...(this.relayOptions.env ?? {}),
+        }),
+        resolveRelayEnv: () => ({
+          ...(this.getRelayEnv() ?? filteredEnv()),
+          // Subscription logins win over API keys: the broker would otherwise
+          // hand e.g. ANTHROPIC_API_KEY to a Claude agent that has a setup token.
+          // `undefined` removes the value the broker inherits from process.env;
+          // agentCredentialEnv() gives it back to agents of other CLIs.
+          ...Object.fromEntries(
+            shadowedCredentialKeys(this.getMergedRelayEnvSource()).map((key) => [key, undefined])
+          ),
+        }),
+        onLog: (message) => this.log(message),
+        getAbortSignal: () => this.abortController?.signal,
+      });
     if (!this.executor && !this.processBackend) {
       // Only reached when the caller injected neither an executor nor a
       // backend. The config's provider defaults to `none`, which yields
@@ -2403,267 +2253,12 @@ export class WorkflowRunner {
     };
   }
 
-  private clearRelayListeners(): void {
-    for (const off of this.unsubRelayListeners) {
-      try {
-        off();
-      } catch {
-        /* ignore */
-      }
-    }
-    this.unsubRelayListeners = [];
-  }
-
-  private wireRelayClient(runId: string): void {
-    if (!this.relay) return;
-
-    this.clearRelayListeners();
-    this.unsubRelayListeners.push(this.relay.onEvent(this.createBrokerEventHandler(runId)));
-    const unsubBrokerExit = this.relay.onBrokerExit?.((info) => {
-      if (this.relay?.brokerPid === info.pid) {
-        this.relay = undefined;
-      }
-      this.log(
-        `Broker exited (pid: ${info.pid ?? '?'}, code: ${info.code ?? '?'}, signal: ${info.signal ?? '?'})`
-      );
-    });
-    if (unsubBrokerExit) {
-      this.unsubRelayListeners.push(unsubBrokerExit);
-    }
-    this.relay.connectEvents();
-  }
-
-  private async startBroker(context: BrokerRunContext): Promise<void> {
-    await this.startOrReuseSharedBroker(context.runId, context.channel, context.relaycastDisabled);
-    if (!this.relay) {
-      throw new Error('Broker client was not initialized');
-    }
-    this.wireRelayClient(context.runId);
-  }
-
-  /**
-   * Parse a Retry-After header. Supports both forms in RFC 9110: delay-seconds
-   * and an HTTP-date. Returns undefined when absent or unparseable, and clamps
-   * to a ceiling so a hostile or mistaken value cannot stall a run.
-   */
-  private parseRetryAfterMs(header: string | null | undefined): number | undefined {
-    if (!header) return undefined;
-    const trimmed = header.trim();
-    if (!trimmed) return undefined;
-    const seconds = Number(trimmed);
-    const ms = Number.isFinite(seconds)
-      ? seconds * 1000
-      : Date.parse(trimmed) - Date.now();
-    if (!Number.isFinite(ms) || ms <= 0) return undefined;
-    return Math.min(ms, WORKSPACE_PROVISION_MAX_RETRY_AFTER_MS);
-  }
-
-  private isRetryableProtocolError(error: unknown): boolean {
-    const candidate = error as { retryable?: unknown; status?: unknown; message?: unknown } | undefined;
-    if (candidate?.retryable === true) return true;
-    if (typeof candidate?.status === 'number' && candidate.status >= 500) return true;
-    const message = typeof candidate?.message === 'string' ? candidate.message : '';
-    return /\b(fetch failed|econn|enotfound|eai_again|socket hang up|network|service unavailable|timed out)\b/i.test(
-      message
-    );
-  }
-
   private isTransientAgentNetworkError(error: unknown): boolean {
     const candidate = error as { retryable?: unknown; status?: unknown; message?: unknown } | undefined;
     if (candidate?.retryable === true) return true;
     if (typeof candidate?.status === 'number' && candidate.status >= 500) return true;
     const message = error instanceof Error ? error.message : String(error);
     return /\b(fetch failed|econn|enotfound|eai_again|socket hang up|network error|connection reset|connection refused|service unavailable)\b/i.test(message);
-  }
-
-  private async recoverBroker(reason: string): Promise<void> {
-    if (!this.currentBrokerContext) {
-      throw new Error(`Broker unavailable and no recovery context exists (${reason})`);
-    }
-    if (this.brokerRecoveryPromise) {
-      await this.brokerRecoveryPromise;
-      return;
-    }
-    if (this.activeAgentHandles.size > 0) {
-      const activeAgents = [...this.activeAgentHandles.keys()];
-      throw new Error(
-        `Broker recovery is unsafe while ${activeAgents.length} agent${activeAgents.length === 1 ? ' is' : 's are'} still active: ${activeAgents.slice(0, 3).join(', ')}`
-      );
-    }
-
-    this.brokerRecoveryPromise = (async () => {
-      this.log(`Broker unavailable (${reason}); restarting...`);
-      this.clearRelayListeners();
-      await this.shutdownRelay().catch(() => undefined);
-      await this.startBroker(this.currentBrokerContext!);
-      this.log('Broker restarted');
-    })();
-
-    try {
-      await this.brokerRecoveryPromise;
-    } finally {
-      this.brokerRecoveryPromise = undefined;
-    }
-  }
-
-  private async withBrokerRecovery<T>(operation: string, work: (relay: HarnessDriverClient) => Promise<T>): Promise<T> {
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= BROKER_OPERATION_MAX_ATTEMPTS; attempt++) {
-      const relay = this.relay;
-      if (!relay) {
-        lastError = new Error(`Broker unavailable while ${operation}`);
-      } else {
-        try {
-          return await work(relay);
-        } catch (error) {
-          lastError = error;
-          if (!this.isRetryableProtocolError(error)) {
-            throw error;
-          }
-        }
-      }
-
-      if (attempt >= BROKER_OPERATION_MAX_ATTEMPTS) {
-        break;
-      }
-      await this.recoverBroker(`${operation} failed`);
-      await this.delay(BROKER_OPERATION_RETRY_DELAY_MS * attempt);
-    }
-
-    const message = lastError instanceof Error ? lastError.message : String(lastError);
-    throw new Error(`Broker operation failed during ${operation}: ${message}`);
-  }
-
-  // ── Relaycast auto-provisioning ────────────────────────────────────────
-
-  /**
-   * Ensure a Relaycast workspace API key is available for the broker.
-   * Resolution order:
-   *   1. RELAY_API_KEY environment variable (explicit override)
-   *   2. Auto-create a fresh workspace via the Relaycast API
-   *
-   * Each workflow run gets its own isolated workspace — no caching, no sharing.
-   */
-  private async ensureRelaycastApiKey(channel: string): Promise<void> {
-    if (this.relayApiKey) return;
-
-    // Explicit override from relayOptions or environment takes priority.
-    const envKey = this.relayOptions.env?.RELAY_API_KEY ?? process.env.RELAY_API_KEY;
-    if (envKey) {
-      this.relayApiKey = envKey;
-      return;
-    }
-
-    // Always create a fresh workspace — each run gets full isolation.
-    const workspaceName = `relay-${channel}-${randomBytes(4).toString('hex')}`;
-    const baseUrl = this.getRelaycastBaseUrl();
-
-    // Retry transient upstream failures. This call happens before any step
-    // runs, so giving up here fails the run with zero steps and an opaque
-    // message. A 5xx or a dropped connection is the service shedding load, not
-    // a problem with the flow; a 4xx is the caller's fault and must not retry.
-    //
-    // The BODY READ is inside the attempt on purpose. `fetch` resolves as soon
-    // as headers arrive, so a connection that drops mid-body rejects at
-    // `res.json()` — after the loop, if parsing sits outside it — and that
-    // transient failure would kill the run exactly like an unretried 503.
-    let parsed: Record<string, any> | undefined;
-    let failure: { kind: 'network'; error: unknown } | { kind: 'http'; status: number; detail: string } | undefined;
-    for (let attempt = 1; attempt <= WORKSPACE_PROVISION_MAX_ATTEMPTS; attempt++) {
-      // Both must be cleared per attempt. Leaving a previous response in scope
-      // makes a later network rejection read the OLD response's `Retry-After`,
-      // so a stale 3600s header would stall every subsequent retry instead of
-      // applying the intended linear backoff.
-      let res: Response | undefined;
-      failure = undefined;
-      try {
-        res = await fetch(`${baseUrl}/v1/workspaces`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name: workspaceName }),
-          ...(this.abortController ? { signal: this.abortController.signal } : {}),
-        });
-        if (res.ok) {
-          parsed = (await res.json()) as Record<string, any>;
-        } else {
-          failure = { kind: 'http', status: res.status, detail: await res.text() };
-        }
-      } catch (error) {
-        failure = { kind: 'network', error };
-      }
-
-      if (!failure) break;
-      const retryable = failure.kind === 'network' || failure.status >= 500;
-      if (!retryable || attempt >= WORKSPACE_PROVISION_MAX_ATTEMPTS) break;
-
-      // Honour Retry-After only from THIS attempt's response, capped so a large
-      // or malformed value cannot stall the run indefinitely.
-      const retryAfterMs =
-        failure.kind === 'http' ? this.parseRetryAfterMs(res?.headers?.get('retry-after')) : undefined;
-      const backoffMs = WORKSPACE_PROVISION_RETRY_DELAY_MS * attempt;
-      const reason = failure.kind === 'network' ? 'network error' : `HTTP ${failure.status}`;
-      this.log(
-        `Relaycast workspace provisioning failed (${reason}); retrying ${attempt}/${WORKSPACE_PROVISION_MAX_ATTEMPTS - 1}...`
-      );
-      await this.abortableDelay(Math.max(retryAfterMs ?? 0, backoffMs));
-      // An abort during the delay must not start another provisioning request.
-      this.checkAborted();
-    }
-
-    if (failure?.kind === 'network') {
-      const message =
-        failure.error instanceof Error ? failure.error.message : String(failure.error);
-      throw describeSetupFailure(
-        'workspace-provisioning',
-        new Error(
-          `Failed to reach Relaycast to create a workspace after ${WORKSPACE_PROVISION_MAX_ATTEMPTS} attempts: ${message}`
-        )
-      );
-    }
-    if (failure?.kind === 'http') {
-      const suffix =
-        failure.status >= 500
-          ? ` (still failing after ${WORKSPACE_PROVISION_MAX_ATTEMPTS} attempts; Relaycast is shedding load, not a problem with this flow)`
-          : '';
-      throw describeSetupFailure(
-        'workspace-provisioning',
-        new Error(`Failed to auto-create Relaycast workspace: ${failure.status} ${failure.detail}${suffix}`)
-      );
-    }
-    if (!parsed) {
-      throw describeSetupFailure(
-        'workspace-provisioning',
-        new Error('Failed to auto-create Relaycast workspace: no response')
-      );
-    }
-
-    const body = parsed;
-    const data = (body.data ?? body) as Record<string, any>;
-    const apiKey = data.api_key as string;
-
-    if (!apiKey) {
-      throw new Error('Relaycast workspace response missing api_key');
-    }
-
-    this.relayApiKey = apiKey;
-    this.relayApiKeyAutoCreated = true;
-
-    // Best-effort: push the key to a co-running dashboard (agent-relay up) so it
-    // can make Relaycast API calls without any file or manual env var setup.
-    const dashboardPort = process.env.AGENT_RELAY_DASHBOARD_PORT || '3888';
-    fetch(`http://127.0.0.1:${dashboardPort}/api/relay-config`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ apiKey }),
-    })
-      .then((res) => {
-        if (!res.ok) {
-          console.warn(`[WorkflowRunner] dashboard key push failed: HTTP ${res.status}`);
-        }
-      })
-      .catch(() => {
-        // Dashboard not running — silently ignore.
-      });
   }
 
   /**
@@ -2679,7 +2274,7 @@ export class WorkflowRunner {
    * @returns the observer URL, or `undefined` if no link could be minted
    */
   private async mintRunObserverUrl(channel: string): Promise<string | undefined> {
-    if (!this.relayApiKey) return undefined;
+    if (!this.brokerTransport.apiKey) return undefined;
 
     const env = { ...process.env, ...(this.relayOptions.env ?? {}) };
 
@@ -2698,13 +2293,13 @@ export class WorkflowRunner {
 
     const minted = await mintObserverToken({
       baseUrl: this.getRelaycastBaseUrl(),
-      workspaceKey: this.relayApiKey,
+      workspaceKey: this.brokerTransport.apiKey,
       name: `relayflows-${channel}-${randomBytes(4).toString('hex')}`,
       description: `Read-only follow-along for the relayflows run in #${channel}`,
       // An auto-created workspace exists only for this run, so the link shows
       // all of it. A user-supplied workspace may carry unrelated traffic —
       // scope the link to this run's channel and leave agent DMs out.
-      filters: this.relayApiKeyAutoCreated
+      filters: this.brokerTransport.apiKeyAutoCreated
         ? { include_dms: true }
         : { include_dms: false, channel_names: [channel] },
       ttlMs: resolveObserverTtlMs(env),
@@ -2895,13 +2490,13 @@ export class WorkflowRunner {
   }
 
   private getMergedRelayEnvSource(): NodeJS.ProcessEnv {
-    const baseUrl = this.relayApiKey ? this.getRelaycastBaseUrl() : undefined;
+    const baseUrl = this.brokerTransport.apiKey ? this.getRelaycastBaseUrl() : undefined;
     return {
       ...process.env,
       ...(this.relayOptions.env ?? {}),
-      ...(this.relayApiKey
+      ...(this.brokerTransport.apiKey
         ? {
-            RELAY_API_KEY: this.relayApiKey,
+            RELAY_API_KEY: this.brokerTransport.apiKey,
             // Keep both names aligned: the broker reads RELAYCAST_BASE_URL,
             // while its spawned MCP clients use the legacy RELAY_BASE_URL.
             RELAYCAST_BASE_URL: baseUrl,
@@ -2917,7 +2512,7 @@ export class WorkflowRunner {
     const inheritedProxyToken = resolveProxyTokenFromEnv(env);
 
     if (
-      !this.relayApiKey &&
+      !this.brokerTransport.apiKey &&
       !this.relayOptions.env &&
       !proxyMode &&
       !(inheritedProxyUrl && inheritedProxyToken)
@@ -2942,392 +2537,8 @@ export class WorkflowRunner {
     return env;
   }
 
-  private getBrokerCwd(): string {
-    return this.relayOptions.cwd ?? this.cwd;
-  }
-
-  private getBrokerStateDir(brokerCwd: string): string {
-    const configured =
-      this.relayOptions.binaryArgs?.stateDir ??
-      this.relayOptions.env?.AGENT_RELAY_STATE_DIR ??
-      process.env.AGENT_RELAY_STATE_DIR;
-    return path.resolve(configured ?? path.join(brokerCwd, '.agentworkforce', 'relay'));
-  }
-
-  private async tryConnectSharedBroker(
-    connectionPath: string,
-    brokerCwd: string,
-    expectedBaseUrl?: string,
-    allowRetireMismatch = false
-  ): Promise<HarnessDriverClient | null> {
-    const conn = readBrokerConnectionFile(connectionPath);
-    if (!conn) {
-      return null;
-    }
-
-    if (!isPidRunning(conn.pid)) {
-      safeUnlinkSync(connectionPath);
-      return null;
-    }
-
-    let client: HarnessDriverClient;
-    try {
-      client = HarnessDriverClient.connect({ cwd: brokerCwd, connectionPath });
-      await client.getStatus();
-    } catch {
-      return null;
-    }
-
-    if (expectedBaseUrl !== undefined) {
-      // `relay_base_url` was added to the broker session after the pinned
-      // harness-driver release. Treat its absence as an older broker's
-      // missing capability; brokers that report an origin are checked
-      // strictly so a known mismatch is never reused.
-      const getSession = (client as { getSession?: () => Promise<unknown> }).getSession;
-      if (typeof getSession === 'function') {
-        let session: unknown;
-        try {
-          session = await getSession.call(client);
-        } catch {
-          this.disconnectRelayClient(client);
-          return null;
-        }
-        const reportedRelayBaseUrl =
-          session && typeof session === 'object' && 'relay_base_url' in session
-            ? (session as { relay_base_url?: unknown }).relay_base_url
-            : undefined;
-        if (typeof reportedRelayBaseUrl === 'string' && reportedRelayBaseUrl.trim()) {
-          let reportedBaseUrl: string;
-          try {
-            reportedBaseUrl = resolveRelaycastBaseUrl({
-              RELAYCAST_BASE_URL: reportedRelayBaseUrl,
-            });
-          } catch {
-            if (allowRetireMismatch) {
-              await this.retireMismatchedSharedBroker(client, connectionPath, expectedBaseUrl);
-              return null;
-            }
-            this.disconnectRelayClient(client);
-            return null;
-          }
-          if (reportedBaseUrl !== expectedBaseUrl) {
-            if (allowRetireMismatch) {
-              await this.retireMismatchedSharedBroker(client, connectionPath, expectedBaseUrl);
-              return null;
-            }
-            this.disconnectRelayClient(client);
-            return null;
-          }
-        }
-      }
-    }
-    return client;
-  }
-
-  private async retireMismatchedSharedBroker(
-    relay: HarnessDriverClient,
-    connectionPath: string,
-    expectedBaseUrl: string
-  ): Promise<void> {
-    const lease = this.sharedBrokerLease;
-    const otherLiveLeases = lease
-      ? this.countLiveSharedBrokerLeases(lease.stateDir, lease.leasePath)
-      : 0;
-    const workflowOwned = lease ? this.isWorkflowOwnedSharedBroker(lease) : false;
-    if (!lease || otherLiveLeases > 0 || !workflowOwned) {
-      // The locked probe owns a live transport even when replacement is
-      // refused; release it before propagating the fail-closed error.
-      this.disconnectRelayClient(relay);
-      throw new Error(
-        `Cannot replace shared broker for ${expectedBaseUrl}: it is still in use or not workflow-owned`
-      );
-    }
-
-    try {
-      await relay.shutdown();
-    } catch (error) {
-      this.disconnectRelayClient(relay);
-      throw error;
-    }
-    safeUnlinkSync(connectionPath);
-    safeUnlinkSync(lease.ownerPath);
-  }
-
-  private async acquireSharedBrokerStartLock(
-    stateDir: string,
-    startupTimeoutMs: number
-  ): Promise<() => void> {
-    mkdirSync(stateDir, { recursive: true });
-    const lockDir = path.join(stateDir, SHARED_BROKER_LOCK_DIRNAME);
-    const deadline = Date.now() + Math.max(startupTimeoutMs + 5_000, 10_000);
-    const staleAfterMs = Math.max(startupTimeoutMs * 2, 30_000);
-
-    for (;;) {
-      try {
-        mkdirSync(lockDir);
-        writeFileSync(
-          path.join(lockDir, 'owner.json'),
-          JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
-          'utf-8'
-        );
-        return () => {
-          rmSync(lockDir, { recursive: true, force: true });
-        };
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw err;
-        }
-      }
-
-      try {
-        const stat = statSync(lockDir);
-        if (Date.now() - stat.mtimeMs > staleAfterMs) {
-          rmSync(lockDir, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        continue;
-      }
-
-      if (Date.now() > deadline) {
-        throw new Error(`Timed out waiting for shared broker startup lock at ${lockDir}`);
-      }
-      await sleepMs(SHARED_BROKER_LOCK_POLL_MS);
-    }
-  }
-
-  private createSharedBrokerLease(
-    stateDir: string,
-    connectionPath: string,
-    runId: string,
-    startedBroker: boolean
-  ): SharedBrokerLease {
-    const leaseDir = path.join(stateDir, SHARED_BROKER_LEASE_DIRNAME);
-    const ownerPath = path.join(stateDir, SHARED_BROKER_OWNER_FILENAME);
-    mkdirSync(leaseDir, { recursive: true });
-    const leasePath = path.join(
-      leaseDir,
-      `${process.pid}-${runId}-${randomBytes(4).toString('hex')}.json`
-    );
-    writeFileSync(
-      leasePath,
-      JSON.stringify({
-        pid: process.pid,
-        runId,
-        startedBroker,
-        createdAt: new Date().toISOString(),
-      }),
-      'utf-8'
-    );
-    return { stateDir, connectionPath, ownerPath, leasePath, startedBroker };
-  }
-
-  private writeSharedBrokerOwner(lease: SharedBrokerLease): void {
-    const conn = readBrokerConnectionFile(lease.connectionPath);
-    writeFileSync(
-      lease.ownerPath,
-      JSON.stringify({
-        pid: conn?.pid,
-        createdByPid: process.pid,
-        createdAt: new Date().toISOString(),
-      }),
-      'utf-8'
-    );
-  }
-
-  private isWorkflowOwnedSharedBroker(lease: SharedBrokerLease): boolean {
-    const conn = readBrokerConnectionFile(lease.connectionPath);
-    if (!conn) {
-      return false;
-    }
-    try {
-      const owner = JSON.parse(readFileSync(lease.ownerPath, 'utf-8')) as { pid?: unknown };
-      return owner.pid === conn.pid;
-    } catch {
-      return false;
-    }
-  }
-
-  private disconnectRelayClient(relay: HarnessDriverClient): void {
-    const disconnect = (relay as { disconnect?: () => void }).disconnect;
-    if (typeof disconnect === 'function') {
-      disconnect.call(relay);
-    }
-  }
-
-  private countLiveSharedBrokerLeases(stateDir: string, excludeLeasePath?: string): number {
-    const leaseDir = path.join(stateDir, SHARED_BROKER_LEASE_DIRNAME);
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(leaseDir, { withFileTypes: true });
-    } catch {
-      return 0;
-    }
-
-    let live = 0;
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const leasePath = path.join(leaseDir, entry.name);
-      if (excludeLeasePath && path.resolve(leasePath) === path.resolve(excludeLeasePath)) {
-        continue;
-      }
-      try {
-        const lease = JSON.parse(readFileSync(leasePath, 'utf-8')) as { pid?: unknown };
-        if (typeof lease.pid === 'number' && lease.pid > 0 && isPidRunning(lease.pid)) {
-          live += 1;
-        } else {
-          safeUnlinkSync(leasePath);
-        }
-      } catch {
-        safeUnlinkSync(leasePath);
-      }
-    }
-    return live;
-  }
-
-  private async startOrReuseSharedBroker(
-    runId: string,
-    channel: string,
-    relaycastDisabled: boolean
-  ): Promise<void> {
-    const brokerCwd = this.getBrokerCwd();
-    const stateDir = this.getBrokerStateDir(brokerCwd);
-    const connectionPath = path.join(stateDir, BROKER_CONNECTION_FILENAME);
-    const startupTimeoutMs =
-      this.relayOptions.startupTimeoutMs ?? SHARED_BROKER_DEFAULT_STARTUP_TIMEOUT_MS;
-    const expectedBaseUrl = relaycastDisabled ? undefined : this.getRelaycastBaseUrl();
-    const lease = this.createSharedBrokerLease(stateDir, connectionPath, runId, false);
-    this.sharedBrokerLease = lease;
-
-    const existing = await this.tryConnectSharedBroker(connectionPath, brokerCwd, expectedBaseUrl);
-    if (existing) {
-      this.log('Reusing shared broker...');
-      this.relay = existing;
-      return;
-    }
-
-    const releaseLock = await this.acquireSharedBrokerStartLock(stateDir, startupTimeoutMs);
-    try {
-      const lockedExisting = await this.tryConnectSharedBroker(
-        connectionPath,
-        brokerCwd,
-        expectedBaseUrl,
-        true
-      );
-      if (lockedExisting) {
-        this.log('Reusing shared broker...');
-        this.relay = lockedExisting;
-        return;
-      }
-
-      this.log('Starting broker...');
-      // Include a short run ID suffix in the broker name so a newly-created
-      // broker keeps the same Relaycast identity behavior as previous runs.
-      const brokerBaseName = path.basename(this.cwd) || 'workflow';
-      const brokerName = `${brokerBaseName}-${runId.slice(0, 8)}`;
-      const relayEnv: NodeJS.ProcessEnv = {
-        ...(this.getRelayEnv() ?? filteredEnv()),
-        // Subscription logins win over API keys: the broker would otherwise
-        // hand e.g. ANTHROPIC_API_KEY to a Claude agent that has a setup token.
-        // `undefined` removes the value the broker inherits from process.env;
-        // agentCredentialEnv() gives it back to agents of other CLIs.
-        ...Object.fromEntries(
-          shadowedCredentialKeys(this.getMergedRelayEnvSource()).map((key) => [key, undefined])
-        ),
-        AGENT_RELAY_STATE_DIR: stateDir,
-        // Harness-driver/broker has its own hosted default. Always pass the
-        // runner's resolved origin so auto-created keys and broker auth land
-        // on the same engine, including the default path.
-        ...(expectedBaseUrl
-          ? { RELAYCAST_BASE_URL: expectedBaseUrl, RELAY_BASE_URL: expectedBaseUrl }
-          : {}),
-      };
-      // Broker startup registers with Relaycast, so it sheds load the same way
-      // workspace provisioning does — and it runs before step one, so an
-      // unretried blip fails the whole run with zero steps executed.
-      const spawnBroker = () => HarnessDriverClient.spawn({
-        ...this.relayOptions,
-        cwd: brokerCwd,
-        brokerName,
-        channels: relaycastDisabled ? [] : [channel],
-        binaryArgs: {
-          ...(this.relayOptions.binaryArgs ?? {}),
-          persist: true,
-          stateDir,
-        },
-        env: relayEnv,
-        // Workflows spawn agents across multiple waves; each spawn requires a PTY +
-        // Relaycast registration. 60s is too tight when the broker is saturated with
-        // long-running PTY processes from earlier steps. 120s gives room to breathe.
-        requestTimeoutMs: this.relayOptions.requestTimeoutMs ?? 120_000,
-        // Wire broker stderr to console for observability — skip empty and
-        // JSON event lines (already surfaced via the broker:event emitter).
-        onStderr: (line: string) => {
-          const trimmed = line.trim();
-          if (!trimmed) return;
-          if (trimmed.startsWith('{') && trimmed.endsWith('}')) return;
-          console.log(`${chalk.dim.yellow('[broker]')} ${line}`);
-        },
-      });
-
-      let spawnError: unknown;
-      for (let attempt = 1; attempt <= BROKER_SPAWN_MAX_ATTEMPTS; attempt++) {
-        try {
-          this.relay = await spawnBroker();
-          spawnError = undefined;
-          break;
-        } catch (error) {
-          spawnError = error;
-          // Only transient protocol/network failures are worth another go; a
-          // misconfiguration fails identically every time and retrying it just
-          // delays a real error behind a longer wait.
-          if (!this.isRetryableProtocolError(error) || attempt >= BROKER_SPAWN_MAX_ATTEMPTS) break;
-          this.log(
-            `Broker startup failed (${error instanceof Error ? error.message : String(error)}); retrying ${attempt}/${BROKER_SPAWN_MAX_ATTEMPTS - 1}...`
-          );
-          await this.abortableDelay(BROKER_SPAWN_RETRY_DELAY_MS * attempt);
-          this.checkAborted();
-        }
-      }
-      if (spawnError !== undefined) {
-        throw describeSetupFailure('broker-startup', spawnError);
-      }
-
-      lease.startedBroker = true;
-      this.writeSharedBrokerOwner(lease);
-    } finally {
-      releaseLock();
-    }
-  }
-
   async shutdownRelay(): Promise<void> {
-    const relay = this.relay;
-    const lease = this.sharedBrokerLease;
-    this.sharedBrokerLease = undefined;
-
-    if (!relay) {
-      if (lease) {
-        safeUnlinkSync(lease.leasePath);
-      }
-      return;
-    }
-
-    this.relay = undefined;
-
-    if (!lease) {
-      await relay.shutdown();
-      return;
-    }
-
-    safeUnlinkSync(lease.leasePath);
-    const liveLeases = this.countLiveSharedBrokerLeases(lease.stateDir);
-    if (liveLeases === 0 && (lease.startedBroker || this.isWorkflowOwnedSharedBroker(lease))) {
-      await relay.shutdown();
-      safeUnlinkSync(lease.connectionPath);
-      safeUnlinkSync(lease.ownerPath);
-    } else {
-      this.disconnectRelayClient(relay);
-    }
+    await this.brokerTransport.shutdown();
   }
 
   private async provisionAgents(config: RelayYamlConfig): Promise<void> {
@@ -3385,80 +2596,6 @@ export class WorkflowRunner {
 
   private getRelaycastBaseUrl(): string {
     return resolveRelaycastBaseUrl(this.relayOptions.env ?? {}, process.env);
-  }
-
-  private getRelaycastClient(): RelayCast {
-    if (!this.relayApiKey) {
-      throw new Error('No Relaycast API key available');
-    }
-    if (!this.relaycast) {
-      this.relaycast = new RelayCast({
-        apiKey: this.relayApiKey,
-        baseUrl: this.getRelaycastBaseUrl(),
-      });
-    }
-    return this.relaycast;
-  }
-
-  private async ensureRelaycastRunnerAgent(): Promise<AgentClient> {
-    if (this.relaycastAgent) return this.relaycastAgent;
-
-    const rc = this.getRelaycastClient();
-    let registration;
-    try {
-      registration = await rc.agents.register({ name: 'WorkflowRunner', type: 'agent' });
-    } catch (err) {
-      if (err instanceof RelayError && err.code === 'name_conflict') {
-        registration = await rc.agents.register({
-          name: `WorkflowRunner-${randomBytes(4).toString('hex')}`,
-          type: 'agent',
-        });
-      } else {
-        throw err;
-      }
-    }
-
-    this.relaycastAgent = rc.as(registration.token);
-    return this.relaycastAgent;
-  }
-
-  private async createAndJoinRelaycastChannel(channel: string, topic?: string): Promise<void> {
-    const agent = await this.ensureRelaycastRunnerAgent();
-    try {
-      await agent.channels.create({ name: channel, ...(topic ? { topic } : {}) });
-    } catch (err) {
-      if (!(err instanceof RelayError && err.code === 'name_conflict')) {
-        throw err;
-      }
-    }
-    await agent.channels.join(channel);
-  }
-
-  private async registerRelaycastExternalAgent(name: string, persona?: string): Promise<AgentClient | null> {
-    const rc = this.getRelaycastClient();
-    try {
-      const registration = await rc.agents.register({
-        name,
-        type: 'agent',
-        ...(persona ? { persona } : {}),
-      });
-      return rc.as(registration.token);
-    } catch (err) {
-      if (err instanceof RelayError && err.code === 'name_conflict') {
-        return null;
-      }
-      throw err;
-    }
-  }
-
-  private startRelaycastHeartbeat(agent: AgentClient, intervalMs = 30_000): () => void {
-    const beat = () => {
-      agent.heartbeat().catch(() => {});
-    };
-    const timer = setInterval(beat, intervalMs);
-    timer.unref();
-    beat();
-    return () => clearInterval(timer);
   }
 
   // ── Event subscription ──────────────────────────────────────────────────
@@ -4700,34 +3837,35 @@ export class WorkflowRunner {
       if (requiresBroker) {
         if (!relaycastDisabled) {
           this.log('Resolving Relaycast API key...');
-          await this.ensureRelaycastApiKey(channel);
+          await this.brokerTransport.ensureApiKey(channel);
           this.log('API key resolved');
           const observerUrl = await this.mintRunObserverUrl(channel);
           for (const line of formatObserverGuidance(channel, {
-            workspaceCreated: this.relayApiKeyAutoCreated,
+            workspaceCreated: this.brokerTransport.apiKeyAutoCreated,
             observerUrl,
           })) {
             this.log(line);
           }
         }
 
-        this.currentBrokerContext = {
+        const brokerContext: BrokerRunContext = {
           runId,
           brokerName: this.buildBrokerName(runId),
           channel,
           relaycastDisabled,
         };
-        await this.startBroker(this.currentBrokerContext);
-
-        this.relaycast = undefined;
-        this.relaycastAgent = undefined;
+        await this.brokerTransport.start(brokerContext, {
+          onEvent: this.createBrokerEventHandler(runId),
+          onLog: (message) => this.log(message),
+          getActiveAgentNames: () => [...this.activeAgentHandles.keys()],
+        });
 
         if (!relaycastDisabled) {
           this.log(`Creating channel: ${channel}...`);
           if (isResume) {
-            await this.createAndJoinRelaycastChannel(channel);
+            await this.brokerTransport.createAndJoinChannel(channel);
           } else {
-            await this.createAndJoinRelaycastChannel(channel, workflow.description);
+            await this.brokerTransport.createAndJoinChannel(channel, workflow.description);
           }
           this.log('Channel ready');
 
@@ -4891,7 +4029,7 @@ export class WorkflowRunner {
       }
     } finally {
       // First, ahead of any fallible teardown. An auto-created workspace
-      // belongs to the run that created it — `ensureRelaycastApiKey` promises
+      // belongs to the run that created it — `ensureApiKey` promises
       // "each run gets full isolation" — and leaving the key set breaks that
       // promise on a reused runner instance: the next run silently joins the
       // same workspace, where the previous run's observer link can still watch
@@ -4899,10 +4037,7 @@ export class WorkflowRunner {
       // teardown), which would skip the rest of the block; this invariant is
       // not one to lose to a failed broker shutdown. A key supplied through
       // RELAY_API_KEY is the caller's and is re-read from the environment.
-      if (this.relayApiKeyAutoCreated) {
-        this.relayApiKey = undefined;
-        this.relayApiKeyAutoCreated = false;
-      }
+      this.brokerTransport.releaseRunApiKey();
 
       this.lastFailedStepOutput.clear();
       this.lastCustomVerificationFailure.clear();
@@ -4912,10 +4047,6 @@ export class WorkflowRunner {
       this.ptyOutputBufferSizes.clear();
       this.ptyListeners.clear();
 
-      this.unsubBrokerStderr?.();
-      this.unsubBrokerStderr = undefined;
-
-      this.clearRelayListeners();
       this.lastIdleLog.clear();
       this.lastActivity.clear();
       this.clearPendingHumanQuestionDrafts();
@@ -4930,11 +4061,7 @@ export class WorkflowRunner {
 
       this.log('Shutting down broker...');
       await this.shutdownRelay();
-      this.currentBrokerContext = undefined;
-      this.brokerRecoveryPromise = undefined;
       this.runStartTime = undefined;
-      this.relaycast = undefined;
-      this.relaycastAgent = undefined;
       this.channel = undefined;
       this.trajectory = undefined;
       this.abortController = undefined;
@@ -7309,14 +6436,12 @@ export class WorkflowRunner {
   }
 
   private async releaseStaleRetryAgents(baseRequestedName: string, stepName: string): Promise<void> {
-    if (!this.relay) {
+    if (!this.brokerTransport.connected) {
       return;
     }
 
     const staleAgents = (
-      await this.withBrokerRecovery(`listing stale retry agents for step "${stepName}"`, (relay) =>
-        relay.listAgents()
-      )
+      await this.brokerTransport.listAgents(`listing stale retry agents for step "${stepName}"`)
     ).filter((agent) => agent.name === baseRequestedName || agent.name.startsWith(`${baseRequestedName}-r`));
     if (staleAgents.length === 0) {
       return;
@@ -7326,17 +6451,17 @@ export class WorkflowRunner {
     this.log(`[${stepName}] Releasing stale retry agent(s): ${staleNames.join(', ')}`);
 
     for (const name of staleNames) {
-      await this.withBrokerRecovery(`releasing stale retry agent "${name}"`, (relay) =>
-        relay.release(name, `workflow retry cleanup for step "${stepName}"`)
+      await this.brokerTransport.release(
+        name,
+        `workflow retry cleanup for step "${stepName}"`,
+        `releasing stale retry agent "${name}"`
       );
     }
 
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {
       const remaining = (
-        await this.withBrokerRecovery(`confirming retry cleanup for step "${stepName}"`, (relay) =>
-          relay.listAgents()
-        )
+        await this.brokerTransport.listAgents(`confirming retry cleanup for step "${stepName}"`)
       )
         .map((agent) => agent.name)
         .filter((name) => staleNames.includes(name));
@@ -7584,6 +6709,14 @@ export class WorkflowRunner {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      // A worker can settle on the same turn that the owner fails. Give its
+      // completion handler one turn to mark the handle released before issuing
+      // cleanup, otherwise the transport boundary can observe a duplicate
+      // release under scheduler contention.
+      await Promise.race([
+        workerSettled,
+        new Promise<void>((resolve) => setTimeout(resolve, 0)),
+      ]);
       if (!workerReleased && workerHandle) {
         await workerHandle.release().catch(() => undefined);
       }
@@ -8218,6 +7351,13 @@ export class WorkflowRunner {
         logicalName: reviewerDef.name,
         onSpawned: ({ agent }) => {
           reviewerHandle = agent;
+          // A fast broker can stream the decision before the spawn response
+          // reaches this callback. Complete the deferred release once the
+          // handle becomes available so the review cannot wait forever.
+          if (completedReview && !reviewerReleased) {
+            reviewerReleased = true;
+            void agent.release().catch(() => undefined);
+          }
         },
         onChunk: ({ chunk }) => {
           const nextOutput = reviewOutput + WorkflowRunner.stripAnsi(chunk);
@@ -8599,17 +7739,14 @@ export class WorkflowRunner {
 
     // Register agent in Relaycast for observability
     let stopHeartbeat: (() => void) | undefined;
-    if (this.relayApiKey) {
-      const agentClient = await this.registerRelaycastExternalAgent(
+    if (this.brokerTransport.apiKey) {
+      stopHeartbeat = await this.brokerTransport.startExternalAgentHeartbeat(
         agentName,
         `Non-interactive workflow agent for step "${step.name}" (${agentCli})`
       ).catch((err) => {
         console.warn(`[WorkflowRunner] Failed to register ${agentName} in Relaycast:`, err?.message ?? err);
-        return null;
+        return undefined;
       });
-      if (agentClient) {
-        stopHeartbeat = this.startRelaycastHeartbeat(agentClient);
-      }
     }
 
     // Post assignment notification (no task content — task arrives via direct broker injection)
@@ -8909,7 +8046,7 @@ export class WorkflowRunner {
       const interactiveSpawnPolicy = resolveSpawnPolicy({
         AGENT_NAME: agentName,
         AGENT_CLI: agentCli,
-        RELAY_API_KEY: this.relayApiKey ?? 'workflow-runner',
+        RELAY_API_KEY: this.brokerTransport.apiKey ?? 'workflow-runner',
         AGENT_CHANNELS: (agentChannels ?? []).join(','),
       });
       const proxyMode = await this.resolveAgentProxyMode(agentDef, this.currentConfig);
@@ -8948,11 +8085,12 @@ export class WorkflowRunner {
         `[${step.name}] Spawning ${personaResolution ? `persona ${personaResolution.resolved.spec.id}` : agentCli} (pty)`
       );
       agent = new WorkflowAgentHandle(
-        await this.withBrokerRecovery(`spawning agent for step "${step.name}"`, (relay) =>
-          relay.spawnPty({
+        await this.brokerTransport.spawnPty(
+          {
             ...(spawnOptions as Record<string, unknown>),
             cli: agentCli,
-          } as SpawnPtyInput)
+          } as import('@agent-relay/harness-driver').SpawnPtyInput,
+          `spawning agent for step "${step.name}"`
         )
       );
 
@@ -8968,9 +8106,8 @@ export class WorkflowRunner {
             `Persona "${personaResolution.resolved.spec.id}" failed harness readiness (${ready})`
           );
         }
-        const registered = await this.withBrokerRecovery(
-          `verifying broker registration for persona step "${step.name}"`,
-          (relay) => relay.listAgents()
+        const registered = await this.brokerTransport.listAgents(
+          `verifying broker registration for persona step "${step.name}"`
         );
         if (!registered.some((candidate) => candidate.name === agent?.name)) {
           throw new Error(
@@ -9014,8 +8151,8 @@ export class WorkflowRunner {
       // Register in workers.json so `agents:kill` can find this agent
       let workerPid: number | undefined;
       try {
-        const rawAgents = await this.withBrokerRecovery(`listing spawned agents for step "${step.name}"`, (relay) =>
-          relay.listAgents()
+        const rawAgents = await this.brokerTransport.listAgents(
+          `listing spawned agents for step "${step.name}"`
         );
         workerPid = rawAgents.find((a) => a.name === agentName)?.pid ?? undefined;
       } catch {
@@ -9024,8 +8161,8 @@ export class WorkflowRunner {
       this.registerWorker(agentName, agentCli, step.task ?? '', workerPid);
 
       // Register the spawned agent in Relaycast for observability + start heartbeat
-      if (this.relayApiKey) {
-        const agentClient = await this.registerRelaycastExternalAgent(
+      if (this.brokerTransport.apiKey) {
+        stopHeartbeat = await this.brokerTransport.startExternalAgentHeartbeat(
           liveAgent.name,
           `Workflow agent for step "${step.name}" (${agentCli})`
         ).catch((err) => {
@@ -9033,19 +8170,13 @@ export class WorkflowRunner {
             `[WorkflowRunner] Failed to register ${liveAgent.name} in Relaycast:`,
             err?.message ?? err
           );
-          return null;
+          return undefined;
         });
-
-        // Keep the agent online in the dashboard while it's working
-        if (agentClient) {
-          stopHeartbeat = this.startRelaycastHeartbeat(agentClient);
-        }
       }
 
       // Invite the spawned agent to the workflow channel
-      if (this.channel && this.relayApiKey) {
-        const channelAgent = await this.ensureRelaycastRunnerAgent().catch(() => null);
-        await channelAgent?.channels.invite(this.channel, agent.name).catch(() => {});
+      if (this.channel && this.brokerTransport.apiKey) {
+        await this.brokerTransport.inviteAgent(this.channel, agent.name).catch(() => {});
       }
 
       // Keep operational assignment chatter out of the agent coordination channel.
@@ -9679,12 +8810,13 @@ export class WorkflowRunner {
       .join('\n');
 
     for (const agentName of targets) {
-      await this.withBrokerRecovery(`injecting Relayfile event into "${agentName}"`, (relay) =>
-        relay.sendMessage({
+      await this.brokerTransport.sendMessage(
+        {
           from: 'workflow-runner',
           to: agentName,
           text,
-        })
+        },
+        `injecting Relayfile event into "${agentName}"`
       );
     }
   }
@@ -11468,34 +10600,25 @@ export class WorkflowRunner {
         `Cannot inject ${input.source} answer into "${input.agentName}" because that agent is not active`
       );
     }
-    if (!this.relay) {
+    if (!this.brokerTransport.connected) {
       throw new Error('Cannot inject human answer because the workflow broker is not connected');
     }
 
     this.log(`[${input.stepName}] Injecting ${input.source} answer into ${input.agentName}`);
-    if (typeof this.relay.sendInput === 'function') {
-      void this.relay.sendInput(input.agentName, `${input.text}\r`).catch((err: unknown) => {
+    void this.brokerTransport
+      .sendInput(
+        input.agentName,
+        input.text,
+        `injecting ${input.source} answer into "${input.agentName}"`
+      )
+      .catch((err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
         if (/aborted due to timeout|operation was aborted|timeout/i.test(message)) return;
         this.log(`[${input.stepName}] PTY input dispatch reported an error for ${input.agentName}: ${message}`);
       });
-      // The current broker writes PTY input before replying, but does not ack the
-      // successful write. Give the dispatch a moment to leave this process.
-      await this.delay(500);
-    } else {
-      await Promise.race([
-        this.withBrokerRecovery(`injecting ${input.source} answer into "${input.agentName}"`, (relay) =>
-          relay.sendMessage({
-            from: 'workflow-runner',
-            to: input.agentName,
-            text: input.text,
-          })
-        ),
-        this.delay(20_000).then(() => {
-          throw new Error(`Timed out injecting ${input.source} answer into "${input.agentName}"`);
-        }),
-      ]);
-    }
+    // The current broker writes PTY input before replying, but does not ack the
+    // successful write. Give the dispatch a moment to leave this process.
+    await this.delay(500);
     this.log(`[${input.stepName}] Injected ${input.source} answer into ${input.agentName}`);
     this.postToChannel(`**[${input.stepName}]** Injected ${input.source} answer into \`${input.agentName}\``);
   }
@@ -11790,18 +10913,19 @@ export class WorkflowRunner {
     agentDef: AgentDefinition,
     step: WorkflowStep
   ): Promise<void> {
-    if (!this.relay) return;
+    if (!this.brokerTransport.connected) return;
     const hubAgent = this.resolveHubForNudge(agentDef);
 
     if (hubAgent) {
       // Hub-mediated: tell the hub to check on the idle agent (sent as the hub).
       try {
-        await this.withBrokerRecovery(`nudging idle agent "${agent.name}" via hub`, (relay) =>
-          relay.sendMessage({
+        await this.brokerTransport.sendMessage(
+          {
             from: hubAgent.name,
             to: agent.name,
             text: `Agent ${agent.name} appears idle on step "${step.name}". Check on them and remind them to /exit when done.`,
-          })
+          },
+          `nudging idle agent "${agent.name}" via hub`
         );
         return; // Hub nudge succeeded
       } catch {
@@ -11810,13 +10934,15 @@ export class WorkflowRunner {
     }
 
     // Direct system injection from the workflow runner.
-    await this.withBrokerRecovery(`nudging idle agent "${agent.name}" directly`, (relay) =>
-      relay.sendMessage({
-        from: 'workflow-runner',
-        to: agent.name,
-        text: "You appear idle. If you've completed your task, output /exit. If still working, continue.",
-      })
-    )
+    await this.brokerTransport
+      .sendMessage(
+        {
+          from: 'workflow-runner',
+          to: agent.name,
+          text: "You appear idle. If you've completed your task, output /exit. If still working, continue.",
+        },
+        `nudging idle agent "${agent.name}" directly`
+      )
       .catch(() => {
         // Non-critical — don't break workflow
       });
@@ -12253,7 +11379,7 @@ export class WorkflowRunner {
 
   /** Post a message to the workflow channel. Fire-and-forget — never throws or blocks. */
   private postToChannel(text: string, options: ChannelEvidenceOptions = {}): void {
-    if (!this.relayApiKey || !this.channel) return;
+    if (!this.brokerTransport.apiKey || !this.channel) return;
     this.recordChannelEvidence(text, options);
 
     const stepName = options.stepName ?? this.inferStepNameFromChannelText(text);
@@ -12270,8 +11396,8 @@ export class WorkflowRunner {
       });
     }
 
-    this.ensureRelaycastRunnerAgent()
-      .then((agent) => agent.send(this.channel!, text))
+    this.brokerTransport
+      .postToChannel(this.channel, text)
       .catch(() => {
         // Non-critical — don't break workflow execution
       });
