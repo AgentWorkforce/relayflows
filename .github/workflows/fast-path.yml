@@ -1,11 +1,10 @@
-# Fast path: run the CI checks and pack the npm packages on Blacksmith
-# runners, outside the shared GitHub-hosted queue. Anyone with write access
-# (people or agents) may start it; nothing runs until Khaliq approves the
-# fast-path environment.
-# npm publishing here uses trusted publishing (OIDC bound to publish.yml), so
-# the fast path does not publish: it packs the @relayflows/* packages with
-# `npm pack` and uploads the tarballs as a workflow artifact. It never
-# publishes to npm, never creates a release and never moves a dist-tag.
+# Fast path: run the CI checks and pack the npm packages on GitHub-hosted
+# runners. Anyone with write access (people or agents) may start it; nothing
+# runs until Khaliq approves the fast-path environment. npm publishing here
+# uses trusted publishing (OIDC bound to publish.yml), so the fast path does
+# not publish: it packs the @relayflows/* packages with `npm pack` and uploads
+# the tarballs as a workflow artifact. It never publishes to npm, never
+# creates a release and never moves a dist-tag.
 name: fast-path
 run-name: fast-path ${{ inputs.ref }} (${{ inputs.reason }})
 on:
@@ -29,7 +28,7 @@ jobs:
   test:
     name: Test and typecheck
     environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
     steps:
@@ -51,7 +50,7 @@ jobs:
 
   pack:
     needs: test
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
